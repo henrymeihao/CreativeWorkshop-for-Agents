@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
+      fonts-dejavu-core \
       libglib2.0-0 \
       libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -26,6 +27,7 @@ COPY spec ./spec
 COPY providers ./providers
 COPY cloudflare/__init__.py ./cloudflare/__init__.py
 COPY cloudflare/requirements.txt ./cloudflare/requirements.txt
+COPY cloudflare/darkroom.py ./cloudflare/darkroom.py
 COPY cloudflare/server.py ./cloudflare/server.py
 
 # Prepare CreativeWorkshop base venv and pre-install lightweight image providers:
@@ -33,6 +35,7 @@ COPY cloudflare/server.py ./cloudflare/server.py
 # - pillow: 48 everyday photo adjust/filter/geometry utilities
 # - rembg:  offline AI background removal & subject segmentation (U2-Net-P)
 RUN chmod +x ./bin/cw ./bin/cw-mcp && \
+    export UV_CACHE_DIR=/app/.cw/cache/uv && \
     uv venv --python 3.12 /app/.venv && \
     uv pip install --python /app/.venv/bin/python -r /app/assembly/requirements.txt && \
     ./bin/cw add opencv && \

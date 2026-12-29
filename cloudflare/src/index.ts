@@ -13,7 +13,20 @@ const INACTIVITY_TIMEOUT_MS = 45 * 1000;
 const FILE_TTL_MS = 60 * 60 * 1000;
 const CHUNK_SIZE = 512 * 1024; // 512 KiB chunks stay well under SQLite row limits.
 const MAX_INPUT_BYTES = 20 * 1024 * 1024; // 20 MiB max input image size.
+const DEFAULT_RECIPE_TTL_SECONDS = 86400; // 24h fallback TTL for variant recipes.
 const FILE_URL_RE = /\/files\/([0-9a-f]{32})\/[^"'\s\\)]+/g;
+const ASSET_ID_RE = /^ast_[0-9a-f]{24}$/;
+const RECIPE_ID_RE = /\b(rcp_[0-9a-f]{16})\b/g;
+
+function randomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
 
 function validatePublicHttpsUrl(raw: string): URL {
   const parsed = new URL(raw.trim());
@@ -135,6 +148,7 @@ export class PortraitContainer extends DurableObject<Env> {
   private starting: Promise<void> | undefined;
   private monitoring: Promise<void> | undefined;
   private schemaReady = false;
+  private recipesSynced = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -166,8 +180,35 @@ export class PortraitContainer extends DurableObject<Env> {
         day TEXT PRIMARY KEY,
         calls INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS assets (
+        asset_id TEXT PRIMARY KEY,
+        filename TEXT NOT NULL,
+        total_bytes INTEGER NOT NULL,
+        chunk_count INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS asset_chunks (
+        asset_id TEXT NOT NULL,
+        idx INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (asset_id, idx)
+      );
+      CREATE TABLE IF NOT EXISTS recipes (
+        recipe_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        recipe_json TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        expires_at INTEGER NOT NULL
+      );
     `);
     this.schemaReady = true;
+  }
+
+  private async scheduleAlarm(expiresAt: number): Promise<void> {
+    const currentAlarm = await this.ctx.storage.getAlarm();
+    if (!currentAlarm || currentAlarm > expiresAt) {
+      await this.ctx.storage.setAlarm(expiresAt);
+    }
   }
 
   private checkAndIncrementDailyQuota(): { allowed: boolean; used: number; limit: number } {
@@ -186,18 +227,210 @@ export class PortraitContainer extends DurableObject<Env> {
     return { allowed: true, used: used + 1, limit };
   }
 
+  private async storeAsset(assetId: string, filename: string, bytes: Uint8Array): Promise<void> {
+    this.ensureSchema();
+    const expiresAt = Date.now() + FILE_TTL_MS;
+    const chunkCount = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE));
+
+    this.ctx.storage.sql.exec("DELETE FROM asset_chunks WHERE asset_id = ?", assetId);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO assets (asset_id, filename, total_bytes, chunk_count, expires_at) VALUES (?, ?, ?, ?, ?)",
+      assetId,
+      filename,
+      bytes.byteLength,
+      chunkCount,
+      expiresAt,
+    );
+    for (let i = 0; i < chunkCount; i++) {
+      const slice = bytes.subarray(i * CHUNK_SIZE, Math.min(bytes.byteLength, (i + 1) * CHUNK_SIZE));
+      this.ctx.storage.sql.exec(
+        "INSERT INTO asset_chunks (asset_id, idx, data) VALUES (?, ?, ?)",
+        assetId,
+        i,
+        slice,
+      );
+    }
+    await this.scheduleAlarm(expiresAt);
+  }
+
+  private async checkAndRefreshAsset(assetId: string): Promise<boolean> {
+    this.ensureSchema();
+    const now = Date.now();
+    const rows = [
+      ...this.ctx.storage.sql.exec<{ expires_at: number }>(
+        "SELECT expires_at FROM assets WHERE asset_id = ?",
+        assetId,
+      ),
+    ];
+    const meta = rows[0];
+    if (!meta) return false;
+    if (meta.expires_at <= now) {
+      this.ctx.storage.sql.exec("DELETE FROM asset_chunks WHERE asset_id = ?", assetId);
+      this.ctx.storage.sql.exec("DELETE FROM assets WHERE asset_id = ?", assetId);
+      return false;
+    }
+    const newExpiresAt = now + FILE_TTL_MS;
+    this.ctx.storage.sql.exec("UPDATE assets SET expires_at = ? WHERE asset_id = ?", newExpiresAt, assetId);
+    await this.scheduleAlarm(newExpiresAt);
+    return true;
+  }
+
+  private readStoredAsset(assetId: string): { filename: string; bytes: Uint8Array } | null {
+    this.ensureSchema();
+    const rows = [
+      ...this.ctx.storage.sql.exec<{
+        filename: string;
+        total_bytes: number;
+        expires_at: number;
+      }>("SELECT filename, total_bytes, expires_at FROM assets WHERE asset_id = ?", assetId),
+    ];
+    const meta = rows[0];
+    if (!meta) return null;
+    if (meta.expires_at <= Date.now()) {
+      this.ctx.storage.sql.exec("DELETE FROM asset_chunks WHERE asset_id = ?", assetId);
+      this.ctx.storage.sql.exec("DELETE FROM assets WHERE asset_id = ?", assetId);
+      return null;
+    }
+
+    const combined = new Uint8Array(meta.total_bytes);
+    let offset = 0;
+    const chunks = this.ctx.storage.sql.exec<{ data: ArrayBuffer }>(
+      "SELECT data FROM asset_chunks WHERE asset_id = ? ORDER BY idx ASC",
+      assetId,
+    );
+    for (const row of chunks) {
+      const bytes = new Uint8Array(row.data);
+      combined.set(bytes, offset);
+      offset += bytes.byteLength;
+    }
+    return { filename: meta.filename, bytes: combined };
+  }
+
+  private async syncRecipesToContainer(): Promise<void> {
+    if (!this.ctx.container?.running) return;
+    this.ensureSchema();
+    const now = Date.now();
+    const rows = [
+      ...this.ctx.storage.sql.exec<{
+        recipe_id: string;
+        name: string;
+        recipe_json: string;
+        notes: string;
+        expires_at: number;
+      }>("SELECT recipe_id, name, recipe_json, notes, expires_at FROM recipes WHERE expires_at > ?", now),
+    ];
+    if (rows.length === 0) {
+      this.recipesSynced = true;
+      return;
+    }
+
+    const recipes = rows.map((row) => {
+      let parsed: unknown = {};
+      try {
+        parsed = JSON.parse(row.recipe_json);
+      } catch {
+        parsed = {};
+      }
+      return {
+        recipe_id: row.recipe_id,
+        name: row.name,
+        recipe: parsed,
+        recipe_json: row.recipe_json,
+        notes: row.notes,
+        ttl_seconds: Math.max(1, Math.floor((row.expires_at - now) / 1000)),
+        expires_at: row.expires_at,
+      };
+    });
+
+    try {
+      const port = this.ctx.container.getTcpPort(CONTAINER_PORT);
+      const res = await port.fetch("http://container/internal/recipes/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ recipes }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      await res.body?.cancel();
+      if (res.ok) {
+        this.recipesSynced = true;
+      } else {
+        console.error("Failed to sync recipes to container: HTTP", res.status);
+      }
+    } catch (err) {
+      console.error("Failed to sync recipes to container:", err);
+    }
+  }
+
+  private async persistRecipesFromContainer(recipeIds: string[]): Promise<void> {
+    if (recipeIds.length === 0 || !this.ctx.container?.running) return;
+    this.ensureSchema();
+    const port = this.ctx.container.getTcpPort(CONTAINER_PORT);
+    let earliestExpiry: number | null = null;
+
+    for (const recipeId of recipeIds) {
+      try {
+        const res = await port.fetch(`http://container/internal/recipes/${recipeId}`, {
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) {
+          await res.body?.cancel();
+          continue;
+        }
+        const data = (await res.json()) as {
+          recipe_id?: string;
+          name?: string;
+          recipe?: unknown;
+          recipe_json?: string;
+          notes?: string;
+          ttl_seconds?: number;
+        };
+        const name = typeof data.name === "string" ? data.name : "";
+        const recipeJson =
+          typeof data.recipe_json === "string" ? data.recipe_json : JSON.stringify(data.recipe ?? {});
+        const notes = typeof data.notes === "string" ? data.notes : "";
+        const ttlSeconds =
+          typeof data.ttl_seconds === "number" && Number.isFinite(data.ttl_seconds) && data.ttl_seconds > 0
+            ? data.ttl_seconds
+            : DEFAULT_RECIPE_TTL_SECONDS;
+        const expiresAt = Date.now() + ttlSeconds * 1000;
+
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO recipes (recipe_id, name, recipe_json, notes, expires_at) VALUES (?, ?, ?, ?, ?)",
+          recipeId,
+          name,
+          recipeJson,
+          notes,
+          expiresAt,
+        );
+        if (earliestExpiry === null || expiresAt < earliestExpiry) {
+          earliestExpiry = expiresAt;
+        }
+      } catch (err) {
+        console.error("Failed to cache recipe in DO SQLite:", recipeId, err);
+      }
+    }
+
+    if (earliestExpiry !== null) {
+      await this.scheduleAlarm(earliestExpiry);
+    }
+  }
+
   private async persistGeneratedFilesFromContainer(tokens: string[]): Promise<void> {
     if (tokens.length === 0 || !this.ctx.container?.running) return;
     this.ensureSchema();
     const port = this.ctx.container.getTcpPort(CONTAINER_PORT);
     const expiresAt = Date.now() + FILE_TTL_MS;
+    let persistedAny = false;
 
     for (const token of tokens) {
       try {
         const res = await port.fetch(`http://container/internal/files/${token}`, {
           signal: AbortSignal.timeout(15_000),
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          await res.body?.cancel();
+          continue;
+        }
         const mime = res.headers.get("content-type") || "image/png";
         const filename = res.headers.get("x-cw-filename") || `${token}.png`;
         const buf = new Uint8Array(await res.arrayBuffer());
@@ -222,14 +455,14 @@ export class PortraitContainer extends DurableObject<Env> {
             slice,
           );
         }
+        persistedAny = true;
       } catch (err) {
         console.error("Failed to cache output file in DO SQLite:", token, err);
       }
     }
 
-    const currentAlarm = await this.ctx.storage.getAlarm();
-    if (!currentAlarm || currentAlarm > expiresAt) {
-      await this.ctx.storage.setAlarm(expiresAt);
+    if (persistedAny) {
+      await this.scheduleAlarm(expiresAt);
     }
   }
 
@@ -277,18 +510,39 @@ export class PortraitContainer extends DurableObject<Env> {
   async alarm(): Promise<void> {
     this.ensureSchema();
     const now = Date.now();
-    const expired = [
+
+    const expiredFiles = [
       ...this.ctx.storage.sql.exec<{ token: string }>("SELECT token FROM files WHERE expires_at <= ?", now),
     ];
-    for (const row of expired) {
+    for (const row of expiredFiles) {
       this.ctx.storage.sql.exec("DELETE FROM file_chunks WHERE token = ?", row.token);
       this.ctx.storage.sql.exec("DELETE FROM files WHERE token = ?", row.token);
     }
-    const next = [
-      ...this.ctx.storage.sql.exec<{ next_exp: number | null }>("SELECT MIN(expires_at) AS next_exp FROM files"),
+
+    const expiredAssets = [
+      ...this.ctx.storage.sql.exec<{ asset_id: string }>("SELECT asset_id FROM assets WHERE expires_at <= ?", now),
     ];
-    if (next[0]?.next_exp) {
-      await this.ctx.storage.setAlarm(next[0].next_exp);
+    for (const row of expiredAssets) {
+      this.ctx.storage.sql.exec("DELETE FROM asset_chunks WHERE asset_id = ?", row.asset_id);
+      this.ctx.storage.sql.exec("DELETE FROM assets WHERE asset_id = ?", row.asset_id);
+    }
+
+    this.ctx.storage.sql.exec("DELETE FROM recipes WHERE expires_at <= ?", now);
+
+    const nextCandidates: number[] = [];
+    for (const query of [
+      "SELECT MIN(expires_at) AS next_exp FROM files",
+      "SELECT MIN(expires_at) AS next_exp FROM assets",
+      "SELECT MIN(expires_at) AS next_exp FROM recipes",
+    ]) {
+      const rows = [...this.ctx.storage.sql.exec<{ next_exp: number | null }>(query)];
+      const nextExp = rows[0]?.next_exp;
+      if (typeof nextExp === "number") {
+        nextCandidates.push(nextExp);
+      }
+    }
+    if (nextCandidates.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...nextCandidates));
     }
   }
 
@@ -308,9 +562,19 @@ export class PortraitContainer extends DurableObject<Env> {
       return this.ctx.container.getTcpPort(CONTAINER_PORT).fetch(new Request(fallbackUrl, { method: "GET" }));
     }
 
-    // 2. Enforce daily tool-call quota & pre-fetch remote image at the Worker edge (container stays air-gapped).
+    // 2. Enforce daily tool-call quota, pre-fetch remote images at edge, and validate persistent asset_id.
     let rawBody: string | null = null;
-    let stagedImage: { bytes: Uint8Array; filename: string; targetField: "photo" | "image_url"; rpcObj: Record<string, unknown> } | null = null;
+    let stagedAsset: {
+      assetId: string;
+      bytes: Uint8Array;
+      filename: string;
+      targetField: "photo" | "image_url";
+      rpcObj: Record<string, unknown>;
+    } | null = null;
+    let rehydrateAsset: {
+      assetId: string;
+      rpcObj: Record<string, unknown>;
+    } | null = null;
     if ((url.pathname === "/mcp" || url.pathname === "/mcp/") && request.method === "POST") {
       rawBody = await request.text();
       let parsedRpc: Record<string, unknown> | null = null;
@@ -367,7 +631,9 @@ export class PortraitContainer extends DurableObject<Env> {
           if (sourceUrl && targetField) {
             try {
               const bytes = await fetchImageAtEdge(sourceUrl);
-              stagedImage = { bytes, filename, targetField, rpcObj: parsedRpc };
+              const assetId = `ast_${randomHex(12)}`;
+              await this.storeAsset(assetId, filename, bytes);
+              stagedAsset = { assetId, bytes, filename, targetField, rpcObj: parsedRpc };
             } catch (err) {
               const message = err instanceof Error ? err.message : String(err);
               return Response.json({
@@ -379,6 +645,29 @@ export class PortraitContainer extends DurableObject<Env> {
                 },
               });
             }
+          } else if (typeof args.asset_id === "string" && ASSET_ID_RE.test(args.asset_id.trim())) {
+            const assetId = args.asset_id.trim();
+            const active = await this.checkAndRefreshAsset(assetId);
+            if (!active) {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: parsedRpc.id ?? null,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: "Asset not found or expired (60-minute TTL). Please re-attach the photo.",
+                    },
+                  ],
+                  isError: true,
+                },
+              });
+            }
+            if (args.asset_id !== assetId) {
+              args.asset_id = assetId;
+              rawBody = JSON.stringify(parsedRpc);
+            }
+            rehydrateAsset = { assetId, rpcObj: parsedRpc };
           }
         }
       }
@@ -390,36 +679,95 @@ export class PortraitContainer extends DurableObject<Env> {
     });
     await this.starting;
 
-    // 3b. If we fetched the input image at the edge, push it to the air-gapped container over loopback.
-    if (stagedImage) {
-      const uploadRes = await this.ctx.container!.getTcpPort(CONTAINER_PORT).fetch("http://container/internal/inputs", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "X-CW-Filename": stagedImage.filename.replace(/[\r\n"]/g, "_"),
-        },
-        body: stagedImage.bytes,
-        signal: AbortSignal.timeout(30_000),
-      });
+    // 3b. Push newly fetched asset or re-hydrate an existing DO SQLite asset after container sleep.
+    if (stagedAsset) {
+      const uploadRes = await this.ctx.container!
+        .getTcpPort(CONTAINER_PORT)
+        .fetch(`http://container/internal/assets/${stagedAsset.assetId}`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-CW-Filename": stagedAsset.filename.replace(/[\r\n"]/g, "_"),
+          },
+          body: stagedAsset.bytes,
+          signal: AbortSignal.timeout(30_000),
+        });
+      await uploadRes.body?.cancel();
       if (!uploadRes.ok) {
         return Response.json({
           jsonrpc: "2.0",
-          id: stagedImage.rpcObj.id ?? null,
+          id: stagedAsset.rpcObj.id ?? null,
           result: {
             content: [{ type: "text", text: `Failed to stage input image in container (HTTP ${uploadRes.status}).` }],
             isError: true,
           },
         });
       }
-      const { input_id } = (await uploadRes.json()) as { input_id: string };
-      const params = stagedImage.rpcObj.params as Record<string, unknown>;
+      const params = stagedAsset.rpcObj.params as Record<string, unknown>;
       const args = params.arguments as Record<string, unknown>;
-      if (stagedImage.targetField === "photo") {
-        (args.photo as Record<string, unknown>).download_url = `internal://input/${input_id}`;
+      args.asset_id = stagedAsset.assetId;
+      if (stagedAsset.targetField === "photo") {
+        (args.photo as Record<string, unknown>).download_url = `internal://asset/${stagedAsset.assetId}`;
       } else {
-        args.image_url = `internal://input/${input_id}`;
+        args.image_url = `internal://asset/${stagedAsset.assetId}`;
       }
-      rawBody = JSON.stringify(stagedImage.rpcObj);
+      rawBody = JSON.stringify(stagedAsset.rpcObj);
+    } else if (rehydrateAsset) {
+      const port = this.ctx.container!.getTcpPort(CONTAINER_PORT);
+      const headRes = await port.fetch(`http://container/internal/assets/${rehydrateAsset.assetId}`, {
+        method: "HEAD",
+        signal: AbortSignal.timeout(10_000),
+      });
+      await headRes.body?.cancel();
+      if (headRes.status === 404) {
+        const stored = this.readStoredAsset(rehydrateAsset.assetId);
+        if (!stored) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rehydrateAsset.rpcObj.id ?? null,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: "Asset not found or expired (60-minute TTL). Please re-attach the photo.",
+                },
+              ],
+              isError: true,
+            },
+          });
+        }
+        const putRes = await port.fetch(`http://container/internal/assets/${rehydrateAsset.assetId}`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-CW-Filename": stored.filename.replace(/[\r\n"]/g, "_"),
+          },
+          body: stored.bytes,
+          signal: AbortSignal.timeout(30_000),
+        });
+        await putRes.body?.cancel();
+        if (!putRes.ok) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rehydrateAsset.rpcObj.id ?? null,
+            result: {
+              content: [
+                { type: "text", text: `Failed to re-hydrate asset in container (HTTP ${putRes.status}).` },
+              ],
+              isError: true,
+            },
+          });
+        }
+      } else if (!headRes.ok) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rehydrateAsset.rpcObj.id ?? null,
+          result: {
+            content: [{ type: "text", text: `Failed to check asset in container (HTTP ${headRes.status}).` }],
+            isError: true,
+          },
+        });
+      }
     }
 
     const containerUrl = new URL(request.url);
@@ -443,7 +791,7 @@ export class PortraitContainer extends DurableObject<Env> {
 
     const upstream = await this.ctx.container!.getTcpPort(CONTAINER_PORT).fetch(new Request(containerUrl, init));
 
-    // 4. Snapshot any newly created output files from the container into DO SQLite before replying.
+    // 4. Snapshot any newly created output files and recipes from the container into DO SQLite before replying.
     if ((url.pathname === "/mcp" || url.pathname === "/mcp/") && request.method === "POST" && upstream.ok) {
       const contentType = upstream.headers.get("content-type") || "";
       if (contentType.includes("application/json")) {
@@ -452,8 +800,15 @@ export class PortraitContainer extends DurableObject<Env> {
         for (const match of bodyText.matchAll(FILE_URL_RE)) {
           tokens.add(match[1]);
         }
+        const recipeIds = new Set<string>();
+        for (const match of bodyText.matchAll(RECIPE_ID_RE)) {
+          recipeIds.add(match[1]);
+        }
         if (tokens.size > 0) {
           await this.persistGeneratedFilesFromContainer([...tokens]);
+        }
+        if (recipeIds.size > 0) {
+          await this.persistRecipesFromContainer([...recipeIds]);
         }
         return new Response(bodyText, {
           status: upstream.status,
@@ -469,6 +824,7 @@ export class PortraitContainer extends DurableObject<Env> {
   private async startAndWaitForPort(): Promise<void> {
     const container = this.ctx.container!;
     if (!container.running) {
+      this.recipesSynced = false;
       container.start({
         image: container.images.base,
         instance: "basic",
@@ -489,7 +845,12 @@ export class PortraitContainer extends DurableObject<Env> {
           signal: AbortSignal.timeout(1500),
         });
         await response.body?.cancel();
-        if (response.ok) return;
+        if (response.ok) {
+          if (!this.recipesSynced) {
+            await this.syncRecipesToContainer();
+          }
+          return;
+        }
       } catch {
         // Container HTTP server is still starting up.
       }
@@ -506,6 +867,7 @@ export class PortraitContainer extends DurableObject<Env> {
       .catch((error: unknown) => console.error("PortraitContainer exited with error:", error))
       .finally(() => {
         this.monitoring = undefined;
+        this.recipesSynced = false;
       });
     this.ctx.waitUntil(this.monitoring);
   }
