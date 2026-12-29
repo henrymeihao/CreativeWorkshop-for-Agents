@@ -47,14 +47,17 @@ MAX_DOWNLOAD_BYTES = int(os.environ.get("CW_MAX_DOWNLOAD_BYTES", str(20 * 1024 *
 FILE_TTL_SECONDS = int(os.environ.get("CW_CONTAINER_FILE_TTL_SECONDS", "900"))
 PREVIEW_MAX_SIDE = int(os.environ.get("CW_PREVIEW_MAX_SIDE", "1400"))
 FILES_ROOT = os.environ.get("CW_FILES_ROOT", os.path.join(tempfile.gettempdir(), "cw_remote_files"))
+INPUTS_ROOT = os.environ.get("CW_INPUTS_ROOT", os.path.join(tempfile.gettempdir(), "cw_remote_inputs"))
 ALLOW_LOCAL_HTTP = os.environ.get("CW_ALLOW_LOCAL_HTTP", "0") == "1"
 
 os.makedirs(FILES_ROOT, exist_ok=True)
+os.makedirs(INPUTS_ROOT, exist_ok=True)
 
 _REQUEST_ORIGIN: contextvars.ContextVar[str] = contextvars.ContextVar("cw_request_origin", default="")
 _RUN_LOCK = anyio.Semaphore(1)
 _SYSTEM_CACHE: dict[str, Any] | None = None
 _FILE_META: dict[str, dict[str, Any]] = {}
+_INPUT_META: dict[str, dict[str, Any]] = {}
 
 FILE_PARAM_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -163,7 +166,41 @@ def _extract_image_source(arguments: dict[str, Any]) -> tuple[str, str]:
     raise ValueError("Provide either `photo` (attached image in ChatGPT) or `image_url` (public HTTPS URL).")
 
 
+def _finalize_image_bytes(raw: bytes, fallback_name: str, dest_dir: str) -> tuple[str, str]:
+    try:
+        with Image.open(io.BytesIO(raw)) as probe:
+            fmt = (probe.format or "PNG").lower()
+            probe.verify()
+    except Exception as exc:
+        raise ValueError(f"Input file is not a supported image: {exc}") from exc
+
+    ext = "jpg" if fmt == "jpeg" else fmt
+    stem = _safe_stem(fallback_name)
+    in_path = os.path.join(dest_dir, f"{stem}.{ext}")
+    with open(in_path, "wb") as f:
+        f.write(raw)
+    return in_path, stem
+
+
 async def _download_image(url: str, fallback_name: str, dest_dir: str) -> tuple[str, str]:
+    # Fast path: Cloudflare Worker already fetched the image at the edge and staged it locally.
+    if url.startswith("internal://input/"):
+        token = url.removeprefix("internal://input/").strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("Invalid staged input token.")
+        meta = _INPUT_META.pop(token, None)
+        if not meta or not os.path.isfile(meta["path"]):
+            raise ValueError("Staged input image not found or already consumed.")
+        try:
+            with open(meta["path"], "rb") as f:
+                raw = f.read()
+        finally:
+            try:
+                os.remove(meta["path"])
+            except OSError:
+                pass
+        return _finalize_image_bytes(raw, meta.get("filename") or fallback_name, dest_dir)
+
     current = url
     async with httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(45.0, connect=15.0)) as client:
         for _ in range(6):
@@ -192,19 +229,7 @@ async def _download_image(url: str, fallback_name: str, dest_dir: str) -> tuple[
         else:
             raise ValueError("Too many redirects while downloading input image.")
 
-    try:
-        with Image.open(io.BytesIO(raw)) as probe:
-            fmt = (probe.format or "PNG").lower()
-            probe.verify()
-    except Exception as exc:
-        raise ValueError(f"Downloaded file is not a supported image: {exc}") from exc
-
-    ext = "jpg" if fmt == "jpeg" else fmt
-    stem = _safe_stem(fallback_name)
-    in_path = os.path.join(dest_dir, f"{stem}.{ext}")
-    with open(in_path, "wb") as f:
-        f.write(raw)
-    return in_path, stem
+    return _finalize_image_bytes(raw, fallback_name, dest_dir)
 
 
 def _cleanup_expired_files() -> None:
@@ -214,6 +239,15 @@ def _cleanup_expired_files() -> None:
         if not meta or meta["expires_at"] <= now:
             _FILE_META.pop(token, None)
             shutil.rmtree(os.path.join(FILES_ROOT, token), ignore_errors=True)
+    for token in list(_INPUT_META.keys()):
+        meta = _INPUT_META.get(token)
+        if not meta or meta["expires_at"] <= now:
+            _INPUT_META.pop(token, None)
+            try:
+                if meta and os.path.isfile(meta["path"]):
+                    os.remove(meta["path"])
+            except OSError:
+                pass
 
 
 def _store_output_file(src_path: str, stem: str, suffix: str, fmt: str) -> tuple[str, str, str, int]:
@@ -478,7 +512,24 @@ async def handle_call_tool(
     name: str,
     arguments: dict[str, Any] | None,
 ) -> list[types.TextContent | types.ImageContent]:
-    args = arguments or {}
+    try:
+        return await _dispatch_tool(name, arguments or {})
+    except Exception as exc:
+        err = getattr(exc, "error", None)
+        if isinstance(err, dict):
+            msg = f"{err.get('code', 'error')}: {err.get('message', '')}"
+            if err.get("fix"):
+                msg += f" ({err['fix']})"
+        else:
+            detail = str(exc).strip() or repr(exc)
+            msg = f"{type(exc).__name__}: {detail}"
+        raise RuntimeError(msg) from exc
+
+
+async def _dispatch_tool(
+    name: str,
+    args: dict[str, Any],
+) -> list[types.TextContent | types.ImageContent]:
 
     if name == "brighten_face":
         settings = {
@@ -579,6 +630,26 @@ def _serve_stored_file(token: str) -> Response:
     return Response(content=data, headers=headers)
 
 
+async def internal_upload_input_endpoint(request: Request) -> JSONResponse:
+    _cleanup_expired_files()
+    raw = await request.body()
+    if not raw:
+        return JSONResponse({"error": "empty body"}, status_code=400)
+    if len(raw) > MAX_DOWNLOAD_BYTES:
+        return JSONResponse({"error": "input image exceeds size limit"}, status_code=413)
+    token = secrets.token_hex(16)
+    filename = request.headers.get("x-cw-filename") or "photo.png"
+    dest = os.path.join(INPUTS_ROOT, f"{token}.bin")
+    with open(dest, "wb") as f:
+        f.write(raw)
+    _INPUT_META[token] = {
+        "path": dest,
+        "filename": filename,
+        "expires_at": time.time() + 300,
+    }
+    return JSONResponse({"input_id": token, "bytes": len(raw)})
+
+
 async def internal_file_endpoint(request: Request) -> Response:
     return _serve_stored_file(request.path_params["token"])
 
@@ -630,6 +701,7 @@ async def lifespan(_app: Starlette):
 starlette_app = Starlette(
     routes=[
         Route("/health", health_endpoint, methods=["GET"]),
+        Route("/internal/inputs", internal_upload_input_endpoint, methods=["POST"]),
         Route("/internal/files/{token}", internal_file_endpoint, methods=["GET"]),
         Route("/files/{token}/{filename:path}", public_file_endpoint, methods=["GET"]),
     ],

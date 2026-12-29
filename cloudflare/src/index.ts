@@ -12,7 +12,73 @@ const INACTIVITY_TIMEOUT_MS = 90 * 1000;
 // Keep edited output photos downloadable for 60 minutes from DO SQLite without waking the container.
 const FILE_TTL_MS = 60 * 60 * 1000;
 const CHUNK_SIZE = 512 * 1024; // 512 KiB chunks stay well under SQLite row limits.
+const MAX_INPUT_BYTES = 20 * 1024 * 1024; // 20 MiB max input image size.
 const FILE_URL_RE = /\/files\/([0-9a-f]{32})\/[^"'\s\\)]+/g;
+
+function validatePublicHttpsUrl(raw: string): URL {
+  const parsed = new URL(raw.trim());
+  if (parsed.protocol !== "https:") {
+    throw new Error("Only https:// image URLs are allowed.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^10\./.test(host) ||
+    /^127\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    throw new Error(`Refusing non-public host: ${host}`);
+  }
+  return parsed;
+}
+
+async function fetchImageAtEdge(rawUrl: string): Promise<Uint8Array> {
+  const parsed = validatePublicHttpsUrl(rawUrl);
+  const res = await fetch(parsed.toString(), {
+    redirect: "follow",
+    headers: { "User-Agent": "CreativeWorkshop-MCP/1.0" },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch input image (HTTP ${res.status}).`);
+  }
+  const cl = res.headers.get("content-length");
+  if (cl && /^\d+$/.test(cl) && Number.parseInt(cl, 10) > MAX_INPUT_BYTES) {
+    throw new Error("Input image exceeds the 20 MB size limit.");
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    return new Uint8Array(await res.arrayBuffer());
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > MAX_INPUT_BYTES) {
+        await reader.cancel();
+        throw new Error("Input image exceeds the 20 MB size limit.");
+      }
+      chunks.push(value);
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return merged;
+}
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -242,17 +308,28 @@ export class PortraitContainer extends DurableObject<Env> {
       return this.ctx.container.getTcpPort(CONTAINER_PORT).fetch(new Request(fallbackUrl, { method: "GET" }));
     }
 
-    // 2. Enforce daily tool-call quota before waking the container for tools/call.
+    // 2. Enforce daily tool-call quota & pre-fetch remote image at the Worker edge (container stays air-gapped).
     let rawBody: string | null = null;
-    if (url.pathname === "/mcp" && request.method === "POST") {
+    let stagedImage: { bytes: Uint8Array; filename: string; targetField: "photo" | "image_url"; rpcObj: Record<string, unknown> } | null = null;
+    if ((url.pathname === "/mcp" || url.pathname === "/mcp/") && request.method === "POST") {
       rawBody = await request.text();
-      if (rawBody.includes('"tools/call"')) {
+      let parsedRpc: Record<string, unknown> | null = null;
+      try {
+        const candidate = JSON.parse(rawBody);
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          parsedRpc = candidate as Record<string, unknown>;
+        }
+      } catch {
+        parsedRpc = null;
+      }
+
+      if (parsedRpc?.method === "tools/call") {
         const quota = this.checkAndIncrementDailyQuota();
         if (!quota.allowed) {
           return Response.json(
             {
               jsonrpc: "2.0",
-              id: null,
+              id: parsedRpc.id ?? null,
               error: {
                 code: -32000,
                 message: `Daily tool call limit reached (${quota.used}/${quota.limit}). Resets at 00:00 UTC.`,
@@ -260,6 +337,49 @@ export class PortraitContainer extends DurableObject<Env> {
             },
             { status: 429 },
           );
+        }
+
+        const params = parsedRpc.params as Record<string, unknown> | undefined;
+        const args = params?.arguments as Record<string, unknown> | undefined;
+        if (args && typeof args === "object") {
+          const photo = args.photo as Record<string, unknown> | undefined;
+          const imageUrl = typeof args.image_url === "string" ? args.image_url : null;
+          let sourceUrl: string | null = null;
+          let filename = "photo.png";
+          let targetField: "photo" | "image_url" | null = null;
+
+          if (photo && typeof photo === "object" && typeof photo.download_url === "string" && photo.download_url.trim()) {
+            sourceUrl = photo.download_url.trim();
+            filename = typeof photo.file_name === "string" && photo.file_name.trim() ? photo.file_name.trim() : "photo.png";
+            targetField = "photo";
+          } else if (imageUrl && imageUrl.trim()) {
+            sourceUrl = imageUrl.trim();
+            try {
+              const u = new URL(sourceUrl);
+              const base = u.pathname.split("/").pop();
+              if (base) filename = base;
+            } catch {
+              // ignore, validated below
+            }
+            targetField = "image_url";
+          }
+
+          if (sourceUrl && targetField) {
+            try {
+              const bytes = await fetchImageAtEdge(sourceUrl);
+              stagedImage = { bytes, filename, targetField, rpcObj: parsedRpc };
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              return Response.json({
+                jsonrpc: "2.0",
+                id: parsedRpc.id ?? null,
+                result: {
+                  content: [{ type: "text", text: `Image fetch failed: ${message}` }],
+                  isError: true,
+                },
+              });
+            }
+          }
         }
       }
     }
@@ -270,12 +390,45 @@ export class PortraitContainer extends DurableObject<Env> {
     });
     await this.starting;
 
+    // 3b. If we fetched the input image at the edge, push it to the air-gapped container over loopback.
+    if (stagedImage) {
+      const uploadRes = await this.ctx.container!.getTcpPort(CONTAINER_PORT).fetch("http://container/internal/inputs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-CW-Filename": stagedImage.filename.replace(/[\r\n"]/g, "_"),
+        },
+        body: stagedImage.bytes,
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!uploadRes.ok) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: stagedImage.rpcObj.id ?? null,
+          result: {
+            content: [{ type: "text", text: `Failed to stage input image in container (HTTP ${uploadRes.status}).` }],
+            isError: true,
+          },
+        });
+      }
+      const { input_id } = (await uploadRes.json()) as { input_id: string };
+      const params = stagedImage.rpcObj.params as Record<string, unknown>;
+      const args = params.arguments as Record<string, unknown>;
+      if (stagedImage.targetField === "photo") {
+        (args.photo as Record<string, unknown>).download_url = `internal://input/${input_id}`;
+      } else {
+        args.image_url = `internal://input/${input_id}`;
+      }
+      rawBody = JSON.stringify(stagedImage.rpcObj);
+    }
+
     const containerUrl = new URL(request.url);
     containerUrl.protocol = "http:";
     containerUrl.host = "container";
 
     const headers = new Headers(request.headers);
     headers.delete("host");
+    headers.delete("content-length");
     headers.set("x-forwarded-origin", `${url.protocol}//${url.host}`);
 
     const init: RequestInit = {
@@ -291,7 +444,7 @@ export class PortraitContainer extends DurableObject<Env> {
     const upstream = await this.ctx.container!.getTcpPort(CONTAINER_PORT).fetch(new Request(containerUrl, init));
 
     // 4. Snapshot any newly created output files from the container into DO SQLite before replying.
-    if (url.pathname === "/mcp" && request.method === "POST" && upstream.ok) {
+    if ((url.pathname === "/mcp" || url.pathname === "/mcp/") && request.method === "POST" && upstream.ok) {
       const contentType = upstream.headers.get("content-type") || "";
       if (contentType.includes("application/json")) {
         const bodyText = await upstream.text();
@@ -319,7 +472,7 @@ export class PortraitContainer extends DurableObject<Env> {
       container.start({
         image: container.images.base,
         instance: "basic",
-        enableInternet: true,
+        enableInternet: false,
         env: {
           PORT: String(CONTAINER_PORT),
           CW_DEFER_CATALOG: "1",
