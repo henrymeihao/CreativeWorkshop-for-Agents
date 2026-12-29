@@ -7,7 +7,7 @@
     "enabled": true
   },
   "vars": {
-    "DAILY_LIMIT": "50"
+    "DAILY_LIMIT": "200"
   },
   "containers": [
     {

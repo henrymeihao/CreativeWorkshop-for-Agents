@@ -211,12 +211,17 @@ export class PortraitContainer extends DurableObject<Env> {
     }
   }
 
-  private checkAndIncrementDailyQuota(): { allowed: boolean; used: number; limit: number } {
+  private getDailyQuota(): { day: string; used: number; limit: number; remaining: number } {
     this.ensureSchema();
-    const limit = Math.max(1, Number.parseInt(this.env.DAILY_LIMIT || "50", 10) || 50);
+    const limit = Math.max(1, Number.parseInt(this.env.DAILY_LIMIT || "200", 10) || 200);
     const day = new Date().toISOString().slice(0, 10);
     const rows = [...this.ctx.storage.sql.exec<{ calls: number }>("SELECT calls FROM daily_usage WHERE day = ?", day)];
     const used = rows[0]?.calls ?? 0;
+    return { day, used, limit, remaining: Math.max(0, limit - used) };
+  }
+
+  private checkAndIncrementDailyQuota(): { allowed: boolean; used: number; limit: number } {
+    const { day, used, limit } = this.getDailyQuota();
     if (used >= limit) {
       return { allowed: false, used, limit };
     }
@@ -548,6 +553,11 @@ export class PortraitContainer extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    // 0. Lightweight read-only quota check (reads DO SQLite without waking the container).
+    if (url.pathname === "/internal/quota" && request.method === "GET") {
+      return Response.json(this.getDailyQuota());
+    }
 
     // 1. Serve persisted full-res outputs directly from DO SQLite without waking the container!
     const fileMatch = url.pathname.match(/^\/files\/([0-9a-f]{32})\/.+$/);
@@ -881,15 +891,33 @@ export default {
 
     const url = new URL(request.url);
 
-    // Lightweight Worker-level health endpoint (does NOT wake the container).
+    // Lightweight Worker-level health endpoint (reads DO quota SQLite, does NOT wake the container).
     if (url.pathname === "/" || url.pathname === "/health") {
+      const configuredLimit = Math.max(1, Number.parseInt(env.DAILY_LIMIT || "200", 10) || 200);
+      let quota: { day: string; used: number; limit: number; remaining: number } | null = null;
+      try {
+        const stub = env.PORTRAIT_CONTAINER.getByName("singleton");
+        const quotaRes = await stub.fetch("http://do/internal/quota");
+        if (quotaRes.ok) {
+          quota = (await quotaRes.json()) as { day: string; used: number; limit: number; remaining: number };
+        }
+      } catch {
+        quota = null;
+      }
       return withCors(
         Response.json({
           ok: true,
           service: "cw-portrait-mcp",
           mcp_endpoint: `${url.origin}/mcp`,
           auth_enabled: Boolean(env.MCP_AUTH_TOKEN),
-          daily_limit: Number.parseInt(env.DAILY_LIMIT || "50", 10) || 50,
+          daily_limit: quota?.limit ?? configuredLimit,
+          ...(quota
+            ? {
+                daily_used: quota.used,
+                daily_remaining: quota.remaining,
+                quota_day_utc: quota.day,
+              }
+            : {}),
         }),
       );
     }
