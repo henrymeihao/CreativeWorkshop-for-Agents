@@ -1,7 +1,20 @@
 name: Deploy Portrait MCP to Cloudflare Containers
 
 on:
+  push:
+    branches:
+      - deploy/cloudflare
+    paths:
+      - "cloudflare/**"
+      - "providers/opencv/**"
+      - "providers/pillow/**"
+      - "providers/rembg/**"
+      - ".github/workflows/deploy-cloudflare.yml"
   workflow_dispatch:
+
+concurrency:
+  group: deploy-cloudflare-portrait-mcp
+  cancel-in-progress: false
 
 jobs:
   deploy:
