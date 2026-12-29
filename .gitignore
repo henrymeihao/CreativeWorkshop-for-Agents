@@ -12,10 +12,12 @@ CLAUDE.local.md
 __pycache__/
 *.pyc
 .venv
+.cf-venv
 .uv/
 
 # JS
 node_modules/
+cloudflare/.wrangler/
 
 # Runtime state: tool environments, content store, cache, logs, previews
 # (git has no end-of-line comments: keep comments on their own lines)

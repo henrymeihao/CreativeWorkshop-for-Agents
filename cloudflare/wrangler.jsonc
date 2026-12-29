@@ -1,0 +1,38 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cw-portrait-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "DAILY_LIMIT": "200"
+  },
+  "containers": [
+    {
+      "class_name": "PortraitContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": {
+          "dockerfile": "./Dockerfile",
+          "build_context": ".."
+        }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PORTRAIT_CONTAINER",
+        "class_name": "PortraitContainer"
+      }
+    ]
+  },
+  "exports": {
+    "PortraitContainer": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}
