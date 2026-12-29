@@ -7,8 +7,8 @@ interface Env {
 }
 
 const CONTAINER_PORT = 8080;
-// Sleep container 90s after inactivity so Workers Paid 25 GiB-hours/mo lasts all month.
-const INACTIVITY_TIMEOUT_MS = 90 * 1000;
+// Sleep container 45s after inactivity so Workers Paid 25 GiB-hours/mo lasts all month.
+const INACTIVITY_TIMEOUT_MS = 45 * 1000;
 // Keep edited output photos downloadable for 60 minutes from DO SQLite without waking the container.
 const FILE_TTL_MS = 60 * 60 * 1000;
 const CHUNK_SIZE = 512 * 1024; // 512 KiB chunks stay well under SQLite row limits.
@@ -172,7 +172,7 @@ export class PortraitContainer extends DurableObject<Env> {
 
   private checkAndIncrementDailyQuota(): { allowed: boolean; used: number; limit: number } {
     this.ensureSchema();
-    const limit = Math.max(1, Number.parseInt(this.env.DAILY_LIMIT || "200", 10) || 200);
+    const limit = Math.max(1, Number.parseInt(this.env.DAILY_LIMIT || "50", 10) || 50);
     const day = new Date().toISOString().slice(0, 10);
     const rows = [...this.ctx.storage.sql.exec<{ calls: number }>("SELECT calls FROM daily_usage WHERE day = ?", day)];
     const used = rows[0]?.calls ?? 0;
@@ -527,7 +527,7 @@ export default {
           service: "cw-portrait-mcp",
           mcp_endpoint: `${url.origin}/mcp`,
           auth_enabled: Boolean(env.MCP_AUTH_TOKEN),
-          daily_limit: Number.parseInt(env.DAILY_LIMIT || "200", 10) || 200,
+          daily_limit: Number.parseInt(env.DAILY_LIMIT || "50", 10) || 50,
         }),
       );
     }
