@@ -463,6 +463,32 @@ class TestDarkroom(unittest.TestCase):
             f"sheet={sheet_bgr.shape[1]}x{sheet_bgr.shape[0]} ({len(sheet_bytes) // 1024} KB)"
         )
 
+    def test_four_portrait_panels_use_4x1_horizontal_strip_and_dark_hair_stays_neutral(self) -> None:
+        # 1. 4 portrait panels (2:3) -> 4x1 wide horizontal strip; 4 landscape panels -> 2x2 grid.
+        portrait_tile = np.full((300, 200, 3), (80, 90, 100), dtype=np.uint8)
+        sheet_p, _, _ = darkroom.read_image_bytes(
+            darkroom.render_contact_sheet([(f"{i} · Look", portrait_tile) for i in range(1, 5)], max_cell_side=360)
+        )
+        self.assertGreater(sheet_p.shape[1], sheet_p.shape[0] * 2.0, f"Expected 4x1 strip, got {sheet_p.shape}")
+
+        landscape_tile = np.full((200, 300, 3), (80, 90, 100), dtype=np.uint8)
+        sheet_l, _, _ = darkroom.read_image_bytes(
+            darkroom.render_contact_sheet([(f"{i} · Look", landscape_tile) for i in range(1, 5)], max_cell_side=360)
+        )
+        self.assertLess(sheet_l.shape[1], sheet_l.shape[0] * 1.8, f"Expected 2x2 grid, got {sheet_l.shape}")
+
+        # 2. Deep dark neutral hair pixels stay clean without strong cyan/green cast under cool WB + blue shadows.
+        hair = np.full((64, 64, 3), (28, 28, 28), dtype=np.uint8)
+        graded = darkroom.develop_image(
+            hair,
+            {
+                "temperature": -35,
+                "split_tone": {"shadows_hue": 210, "shadows_sat": 14},
+            },
+        )
+        b_mean, g_mean, r_mean = [float(graded[..., c].mean()) for c in range(3)]
+        self.assertLess(g_mean - r_mean, 4.0, f"Green/cyan cast too strong on dark hair: BGR=({b_mean:.1f},{g_mean:.1f},{r_mean:.1f})")
+
 
 if __name__ == "__main__":
     unittest.main()

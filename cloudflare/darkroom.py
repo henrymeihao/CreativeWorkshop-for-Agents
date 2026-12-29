@@ -1149,9 +1149,11 @@ def _apply_lab_stage(
 
         if sh_sat > 1e-6:
             sh_raw = np.clip((mid - l_norm) / max(mid, 1e-4), 0.0, 1.0)
-            w_sh = sh_raw * sh_raw * (3.0 - 2.0 * sh_raw) * np.clip(l_norm / 0.03, 0.0, 1.0)
+            # Keep pitch-black / dark hair roots neutral so cool shadow toning never tints hair cyan.
+            deep_guard = _smoothstep(0.05, 0.22, l_norm)
+            w_sh = sh_raw * sh_raw * (3.0 - 2.0 * sh_raw) * deep_guard
             sh_ua, sh_ub = _hue_to_lab_unit_vector(float(st.get("shadows_hue", 210.0)))
-            scale_sh = (sh_sat * 0.01) * 24.0
+            scale_sh = (sh_sat * 0.01) * 18.0
             lab[..., 1] += scale_sh * sh_ua * w_sh
             lab[..., 2] += scale_sh * sh_ub * w_sh
 
@@ -1373,15 +1375,18 @@ def develop_image(
             t_norm = temperature * 0.01
             ti_norm = tint * 0.01
             r_g = 2.0 ** (t_norm * 0.35 + ti_norm * 0.12)
-            g_g = 2.0 ** (-ti_norm * 0.22)
+            # Slight Planckian green attenuation on negative temperature avoids cyan-green casts on dark/ash hair.
+            g_g = 2.0 ** (-ti_norm * 0.22 + min(0.0, t_norm) * 0.06)
             b_g = 2.0 ** (-t_norm * 0.40 + ti_norm * 0.12)
             luma_norm = 0.2126 * r_g + 0.7152 * g_g + 0.0722 * b_g
             gains = np.array([r_g / luma_norm, g_g / luma_norm, b_g / luma_norm], dtype=np.float32)
 
-            # Gently attenuate WB tint inside near-clipped speculars so pure whites stay clean.
+            # Attenuate WB tint in near-clipped speculars AND deep darks so pure whites and dark hair stay clean.
             max_ch = np.maximum(np.maximum(lin[..., 0], lin[..., 1]), lin[..., 2])
             spec_fade = 1.0 - 0.65 * np.power(np.clip((max_ch - 0.82) / 0.18, 0.0, 1.0), 2.0)
-            eff_gains = 1.0 + (gains[None, None, :] - 1.0) * spec_fade[..., None]
+            shadow_fade = 0.45 + 0.55 * _smoothstep(0.015, 0.14, max_ch)
+            wb_weight = spec_fade * shadow_fade
+            eff_gains = 1.0 + (gains[None, None, :] - 1.0) * wb_weight[..., None]
             lin = lin * eff_gains
 
         if abs(exposure) > 1e-6:
@@ -1485,7 +1490,8 @@ def render_contact_sheet(
     elif n == 3:
         cols, rows = 3, 1
     elif n == 4:
-        cols, rows = 2, 2
+        # Lay out 4 portrait panels as a 4x1 landscape strip so chat UIs render them much larger inline.
+        cols, rows = (4, 1) if aspect < 0.85 else (2, 2)
     elif n in (5, 6):
         cols, rows = (2, 3) if aspect > 1.35 else (3, 2)
     else:

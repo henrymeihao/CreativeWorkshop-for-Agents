@@ -83,6 +83,11 @@ SERVER_INSTRUCTIONS = (
     "call `develop_photo` with `asset_id` + `recipe_id` + `overrides` to render the full-resolution "
     "lossless export from the original photo (never re-process a compressed preview).\n"
     "4. Always show the returned preview image and include the full-resolution download link. "
+    "When saving images in a code sandbox, ALWAYS fetch `contact_sheet_url` or `download_url` "
+    "directly with `curl -fsSL <url> -o /mnt/data/<filename>` — NEVER echo or decode base64 image "
+    "strings in bash, and only download files you actually show to the user.\n"
+    "5. For portraits with dark or ash-toned hair, keep `temperature` moderate (typically -18 to +18) "
+    "and `face_warmth` near 0.0 to +0.08 to prevent cool cyan casts on hair highlights. "
     "Never silently fall back to generative image redrawing unless the user explicitly asks to "
     "generate or repaint new content."
 )
@@ -888,12 +893,13 @@ async def _dispatch_tool(
             "variants": variant_summaries,
             "next_step": (
                 "Ask the user which numbered style they prefer (or what to tweak), then call "
-                "`develop_photo` with `asset_id`, `recipe_id`, and `overrides` for full-res export."
+                "`develop_photo` with `asset_id`, `recipe_id`, and `overrides` for full-res export. "
+                "Sandbox tip: fetch `contact_sheet_url` via `curl` into /mnt/data/; never echo base64 in bash."
             ),
         }
         lines = [f"Rendered {len(variant_summaries)} style variants in {elapsed:.2f}s (asset `{asset_id}`)."]
         if sheet_url:
-            lines.append(f"Contact sheet (valid ~60 min): {sheet_url}")
+            lines.append(f"Contact sheet (valid ~60 min, download via curl — do not echo base64): {sheet_url}")
             lines.append(f"![Style Comparison]({sheet_url})")
         for v in variant_summaries:
             lines.append(f"- **{v['index']} · {v['name']}** (`{v['recipe_id']}`): {v['preview_url']}")
@@ -975,7 +981,7 @@ async def _dispatch_tool(
         }
         lines = [
             f"Developed full-resolution photo in {elapsed:.2f}s ({width}x{height}, {out_fmt.upper()}).",
-            f"Full-resolution download (valid ~60 min): {download_url}",
+            f"Full-resolution download (valid ~60 min, fetch via curl — do not echo base64): {download_url}",
             f"![Developed Photo]({download_url})",
             "",
             f"```json\n{json.dumps(details, indent=2, ensure_ascii=False)}\n```",
@@ -1077,7 +1083,7 @@ async def _dispatch_tool(
         }
         lines = [
             f"Done (`image.adjust.brighten-faces` in {elapsed:.2f}s).",
-            f"Full-resolution download (valid ~60 min): {download_url}",
+            f"Full-resolution download (valid ~60 min, fetch via curl — do not echo base64): {download_url}",
             f"![Brightened Portrait]({download_url})",
             "",
             f"```json\n{json.dumps(details, indent=2, ensure_ascii=False)}\n```",
@@ -1109,7 +1115,7 @@ async def _dispatch_tool(
         }
         lines = [
             f"Done (`image.background.remove` in {elapsed:.2f}s).",
-            f"Full-resolution transparent PNG (valid ~60 min): {download_url}",
+            f"Full-resolution transparent PNG (valid ~60 min, fetch via curl — do not echo base64): {download_url}",
             f"![Background Removed]({download_url})",
             "",
             f"```json\n{json.dumps(details, indent=2, ensure_ascii=False)}\n```",
